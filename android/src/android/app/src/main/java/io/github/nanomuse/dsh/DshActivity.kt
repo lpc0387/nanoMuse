@@ -1,0 +1,384 @@
+package io.github.nanomuse.dsh
+
+import android.annotation.SuppressLint
+import android.app.AlertDialog
+import android.content.Intent
+import android.widget.EditText
+import android.widget.Toast
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.os.Bundle
+import android.text.TextUtils
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.CookieManager
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.TextView
+import androidx.activity.ComponentActivity
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+/**
+ * nanoMuse: the screen for a dsh running on this phone.
+ *
+ * The phone holds its own agent, so it needs its own surface: a top bar that says what state the
+ * host and the hand are in, the dsh web UI underneath, and a banner that replaces a silent black
+ * page with the actual failure. The host runs as the command of a long-lived shell session (see
+ * DshRuntime.serve), so it lives while this screen lives.
+ */
+class DshActivity : ComponentActivity() {
+    private lateinit var statusChip: TextView
+    private lateinit var subtitle: TextView
+    private lateinit var bootCard: LinearLayout
+    private lateinit var bootLine: TextView
+    private lateinit var banner: TextView
+    private lateinit var web: WebView
+    private lateinit var webCard: FrameLayout
+    private var hands: DshHandsClient? = null
+
+    private val cBg = Color.parseColor("#0F1115")
+    private val cBar = Color.parseColor("#151A22")
+    private val cSheet = Color.parseColor("#12161D")
+    private val cHairline = Color.parseColor("#242B36")
+    private val cAccent = Color.parseColor("#5B7CFA")
+    private val cText = Color.parseColor("#E8EBF2")
+    private val cDim = Color.parseColor("#8A93A6")
+    private val cGood = Color.parseColor("#34C759")
+    private val cWarn = Color.parseColor("#F0B429")
+    private val cBad = Color.parseColor("#FF6B6B")
+
+    /** Removes the browser's scrollbars and the rubber band; the page keeps its own scrolling. */
+    private val SHELL_CSS_JS = """
+        (function () {
+          if (document.getElementById('dsh-shell-style')) return;
+          var style = document.createElement('style');
+          style.id = 'dsh-shell-style';
+          style.textContent = '::-webkit-scrollbar{width:0!important;height:0!important;display:none!important}'
+            + '*{scrollbar-width:none!important;-ms-overflow-style:none!important}'
+            + 'html,body{overscroll-behavior:none!important;-webkit-overflow-scrolling:touch}'
+            + 'body{background:transparent!important}';
+          document.head.appendChild(style);
+        })();
+    """.trimIndent()
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    private fun tint(tone: Int, alpha: Int): Int = (tone and 0x00FFFFFF) or (alpha shl 24)
+
+    private fun rounded(color: Int, radiusDp: Int, stroke: Int = Color.TRANSPARENT): GradientDrawable =
+        GradientDrawable().apply {
+            setColor(color)
+            cornerRadius = dp(radiusDp).toFloat()
+            if (stroke != Color.TRANSPARENT) setStroke(dp(1), stroke)
+        }
+
+    private fun chip(label: String, tone: Int): TextView = TextView(this).apply {
+        text = label
+        setTextColor(tone)
+        textSize = 11f
+        gravity = Gravity.CENTER
+        setPadding(dp(10), dp(5), dp(10), dp(5))
+        background = rounded(tint(tone, 0x22), 20, tint(tone, 0x66))
+    }
+
+    private fun status(label: String, tone: Int) {
+        statusChip.text = label
+        statusChip.setTextColor(tone)
+        statusChip.background = rounded(tint(tone, 0x22), 20, tint(tone, 0x66))
+    }
+
+    private fun fail(message: String) {
+        banner.visibility = View.VISIBLE
+        banner.text = message
+        banner.setOnClickListener { banner.visibility = View.GONE; web.reload() }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(cBg)
+        }
+        // The app theme draws edge to edge; keep the bar clear of the status bar and the
+        // gesture area instead of letting the clock sit on the logo.
+        root.fitsSystemWindows = true
+        window.statusBarColor = cBar
+        window.navigationBarColor = cBg
+
+        // ---- top bar: brand, seat, two state chips, reload ----
+        val top = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(12), dp(8), dp(12))
+            setBackgroundColor(cBar)
+        }
+        val logo = TextView(this).apply {
+            text = "d"
+            setTextColor(Color.WHITE)
+            textSize = 17f
+            gravity = Gravity.CENTER
+            typeface = Typeface.DEFAULT_BOLD
+            background = rounded(cAccent, 11)
+            layoutParams = LinearLayout.LayoutParams(dp(34), dp(34))
+        }
+        val titles = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(10), 0, dp(6), 0)
+        }
+        titles.addView(TextView(this).apply {
+            text = "DeepSeek Harness"
+            setTextColor(cText)
+            textSize = 14f
+            typeface = Typeface.DEFAULT_BOLD
+        })
+        subtitle = TextView(this).apply {
+            text = "手机 · 正在启动"
+            setTextColor(cDim)
+            textSize = 11f
+        }
+        titles.addView(subtitle)
+        statusChip = chip("启动中", cWarn)
+        val reload = TextView(this).apply {
+            text = "↻"
+            setTextColor(cText)
+            textSize = 20f
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
+            setOnClickListener { web.reload() }
+        }
+        top.addView(logo)
+        top.addView(titles, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        val add = TextView(this).apply {
+            text = "＋"
+            setTextColor(cText)
+            textSize = 20f
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(dp(34), dp(40))
+            setOnClickListener { askForJoin() }
+        }
+        top.addView(statusChip)
+        top.addView(reload)
+
+        root.addView(top)
+
+        // ---- failure banner: replaces the silent black page ----
+        banner = TextView(this).apply {
+            setTextColor(cBad)
+            textSize = 12f
+            setPadding(dp(16), dp(10), dp(16), dp(10))
+            setBackgroundColor(Color.parseColor("#2A1A1E"))
+            visibility = View.GONE
+        }
+        root.addView(banner)
+
+        // ---- boot card: what is happening before the UI can load ----
+        bootCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(dp(28), dp(40), dp(28), dp(40))
+            setBackgroundColor(cBg)
+        }
+        bootCard.addView(ProgressBar(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(28), dp(28))
+        })
+        bootCard.addView(TextView(this).apply {
+            text = "正在启动手机上的 dsh"
+            setTextColor(cText)
+            textSize = 14f
+            gravity = Gravity.CENTER
+            setPadding(0, dp(16), 0, dp(6))
+        })
+        bootLine = TextView(this).apply {
+            text = "首次启动需要安装 Node 与 dsh，可能要几分钟"
+            setTextColor(cDim)
+            textSize = 11f
+            gravity = Gravity.CENTER
+            maxLines = 3
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        bootCard.addView(bootLine)
+        root.addView(bootCard, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+
+        // ---- the dsh web UI ----
+        web = WebView(this).apply {
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+            settings.textZoom = 100
+            // Browser furniture off: the content scrolls, the page does not look like a page.
+            settings.setSupportZoom(false)
+            settings.builtInZoomControls = false
+            settings.displayZoomControls = false
+            settings.loadWithOverviewMode = false
+            settings.useWideViewPort = false
+            isVerticalScrollBarEnabled = false
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            CookieManager.getInstance().setAcceptCookie(true)
+            CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+            setBackgroundColor(cSheet)
+            webViewClient = object : WebViewClient() {
+                override fun onPageFinished(view: WebView, url: String) {
+                    // Hide the scrollbars the page would draw, and stop the rubber band.
+                    view.evaluateJavascript(SHELL_CSS_JS, null)
+                    runOnUiThread {
+                        bootCard.visibility = View.GONE
+                        webCard.visibility = View.VISIBLE
+                        web.visibility = View.VISIBLE
+                        status("● 在线", cGood)
+                    }
+                }
+
+                override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
+                    if (request.isForMainFrame) {
+                        runOnUiThread { fail("界面加载失败（${error.errorCode}）${error.description} · 点此重试") }
+                    }
+                }
+            }
+        }
+
+        // The page lives in a card with the app's own corners: it reads as a module of the
+        // app, not as a browser window that happens to be full screen.
+        webCard = FrameLayout(this).apply {
+            background = rounded(cSheet, 18, cHairline)
+            clipToOutline = true
+            outlineProvider = object : android.view.ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: android.graphics.Outline) {
+                    outline.setRoundRect(0, 0, view.width, view.height, dp(18).toFloat())
+                }
+            }
+            visibility = View.GONE
+        }
+        webCard.addView(web, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        val sheetWrap = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            setBackgroundColor(cBg)
+        }
+        sheetWrap.addView(webCard, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        root.addView(sheetWrap, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        setContentView(root)
+
+        // A scanned QR opens this screen with the join line attached.
+        intent?.data?.let { uri ->
+            if (uri.scheme == "dshpeer" || uri.scheme == "dshphone") join(uri.toString())
+        }
+
+        val report = { line: String ->
+            val trimmed = line.trim()
+            if (trimmed.isNotEmpty() && !trimmed.startsWith("+")) {
+                runOnUiThread { bootLine.text = trimmed.take(180) }
+            }
+        }
+
+        lifecycleScope.launch {
+            val install = runCatching { DshRuntime.install(this@DshActivity) { line -> report(line) } }
+            if (install.isFailure) {
+                banner.visibility = View.VISIBLE
+                banner.text = "安装失败：${install.exceptionOrNull()?.message} · 点此重试"
+                status("● 安装失败", cBad)
+                return@launch
+            }
+            report("dsh: 启动 dsh web…")
+            var loaded = false
+            lifecycleScope.launch(Dispatchers.IO) {
+                val result = runCatching {
+                    DshRuntime.serve(this@DshActivity) { line ->
+                        val url = DshRuntime.urlIn(line)
+                        if (url != null && !loaded) {
+                            loaded = true
+                            runOnUiThread {
+                                subtitle.text = "手机 · " + url.substringAfter("://").substringBefore("/")
+                                web.loadUrl(url)
+                            }
+                        } else {
+                            report(line)
+                        }
+                    }
+                }
+                if (result.isFailure) {
+                    runOnUiThread {
+                        banner.visibility = View.VISIBLE
+                        banner.text = "启动失败：${result.exceptionOrNull()?.message}"
+                        status("● 未运行", cBad)
+                    }
+                }
+            }
+            hands = DshHandsClient().also { it.connect() }
+            lifecycleScope.launch(Dispatchers.IO) {
+                runCatching { DshRuntime.serveHands(this@DshActivity) { line -> report(line) } }
+            }
+            // Two states in one place: the host (page loaded) and the hand (socket open).
+            lifecycleScope.launch {
+                while (true) {
+                    val up = hands?.connected == true
+                    val address = subtitle.text.toString().substringBefore(" · 手")
+                    subtitle.text = if (up) "$address · 手在线" else "$address · 手离线"
+                    subtitle.setTextColor(if (up) cGood else cDim)
+                    delay(2000)
+                }
+            }
+        }
+    }
+
+    /** Paste the line, or let a scanned QR fill it in. */
+    private fun askForJoin() {
+        val input = EditText(this).apply {
+            hint = "dshpeer://join?url=…&seat=…&token=…"
+            setTextColor(cText)
+            setHintTextColor(cDim)
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            minLines = 3
+        }
+        AlertDialog.Builder(this)
+            .setTitle("加入房间")
+            .setMessage("在 hub 的面板里点「生成二维码」，扫码或把加入文本粘贴到这里。")
+            .setView(input)
+            .setPositiveButton("加入") { _, _ -> join(input.text.toString()) }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun join(text: String) {
+        val target = try {
+            DshJoin.parse(text)
+        } catch (error: Exception) {
+            Toast.makeText(this, error.message, Toast.LENGTH_LONG).show()
+            return
+        }
+        lifecycleScope.launch {
+            val result = runCatching { DshJoin.enroll(this@DshActivity, target) }
+            result.onSuccess { where ->
+                Toast.makeText(this@DshActivity, "已加入 " + target.seat + "\n" + where, Toast.LENGTH_LONG).show()
+                lifecycleScope.launch(Dispatchers.IO) { runCatching { DshRuntime.stop(this@DshActivity) } }
+                android.os.Handler(mainLooper).postDelayed({
+                    finish()
+                    startActivity(Intent(this@DshActivity, DshActivity::class.java).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+                    })
+                }, 1200)
+            }.onFailure { error ->
+                Toast.makeText(this@DshActivity, "加入失败：" + error.message, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        hands?.close()
+        hands = null
+        web.destroy()
+        super.onDestroy()
+    }
+}

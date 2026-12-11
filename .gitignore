@@ -77,3 +77,6 @@ uv.lock
 
 # nanoMuse Cloud relay runtime data
 cloud/data/
+
+# The runtime archive is produced by scripts/package-runtime.mjs (node + dsh, ~190 MB).
+android/src/android/app/src/main/assets/bootstrap.bin
