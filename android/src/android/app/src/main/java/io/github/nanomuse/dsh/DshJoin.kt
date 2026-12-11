@@ -49,6 +49,9 @@ object DshJoin {
      * file is what the plugin reads on its next start.
      */
     suspend fun enroll(context: Context, target: Target): String {
+        // A QR intent can arrive before the screen has booted anything: the write below is a
+        // sandbox command, so the sandbox has to exist first.
+        DshRuntime.bootSandbox(context)
         val payload = JSONObject().apply {
             put("url", target.url)
             put("seat", target.seat)

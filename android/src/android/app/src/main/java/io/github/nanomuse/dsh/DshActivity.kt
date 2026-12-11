@@ -14,6 +14,8 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.ConsoleMessage
+import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
@@ -25,6 +27,10 @@ import android.widget.ProgressBar
 import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.lifecycle.lifecycleScope
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -97,6 +103,31 @@ class DshActivity : ComponentActivity() {
         statusChip.background = rounded(tint(tone, 0x22), 20, tint(tone, 0x66))
     }
 
+    /**
+     * One file with everything the boot said: the runtime's own lines and the page's console.
+     *
+     * A phone has no terminal to look at, and the interesting failures happen on the client
+     * half, which only speaks to the console. This file is app-specific external storage, so a
+     * person can pull it with `adb pull` or share it, and it costs nothing when all is well.
+     */
+    private val logFile: File by lazy { File(getExternalFilesDir(null) ?: filesDir, "dsh.log") }
+
+    private fun log(line: String) {
+        val text = line.trim()
+        if (text.isEmpty()) return
+        val stamp = SimpleDateFormat("MM-dd HH:mm:ss", Locale.US).format(Date())
+        try {
+            synchronized(logFile) {
+                logFile.parentFile?.mkdirs()
+                // One boot at a time: a file past half a megabyte starts over rather than grow.
+                if (logFile.length() > 512L * 1024) logFile.delete()
+                logFile.appendText("$stamp $text\n")
+            }
+        } catch (_: Exception) {
+            // A log that cannot be written must never take the screen down with it.
+        }
+    }
+
     private fun fail(message: String) {
         banner.visibility = View.VISIBLE
         banner.text = message
@@ -106,6 +137,7 @@ class DshActivity : ComponentActivity() {
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        log("open · version ${DshRuntime.versionLabel}")
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -229,10 +261,18 @@ class DshActivity : ComponentActivity() {
             CookieManager.getInstance().setAcceptCookie(true)
             CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
             setBackgroundColor(cSheet)
+            // The page's own failures are the ones a person cannot see otherwise: keep them.
+            webChromeClient = object : WebChromeClient() {
+                override fun onConsoleMessage(message: ConsoleMessage): Boolean {
+                    log("[console] ${message.message()} (${message.sourceId()}:${message.lineNumber()})")
+                    return true
+                }
+            }
             webViewClient = object : WebViewClient() {
                 override fun onPageFinished(view: WebView, url: String) {
                     // Hide the scrollbars the page would draw, and stop the rubber band.
                     view.evaluateJavascript(SHELL_CSS_JS, null)
+                    log("page finished: ${url.replace(Regex("token=[\\w-]+"), "token=…")}")
                     runOnUiThread {
                         bootCard.visibility = View.GONE
                         webCard.visibility = View.VISIBLE
@@ -243,6 +283,7 @@ class DshActivity : ComponentActivity() {
 
                 override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
                     if (request.isForMainFrame) {
+                        log("page error: ${error.errorCode} ${error.description} ${request.url}")
                         runOnUiThread { fail("界面加载失败（${error.errorCode}）${error.description} · 点此重试") }
                     }
                 }
@@ -279,6 +320,7 @@ class DshActivity : ComponentActivity() {
         val report = { line: String ->
             val trimmed = line.trim()
             if (trimmed.isNotEmpty() && !trimmed.startsWith("+")) {
+                log(trimmed)
                 runOnUiThread { bootLine.text = trimmed.take(180) }
             }
         }
@@ -286,6 +328,7 @@ class DshActivity : ComponentActivity() {
         lifecycleScope.launch {
             val install = runCatching { DshRuntime.install(this@DshActivity) { line -> report(line) } }
             if (install.isFailure) {
+                log("install failed: ${install.exceptionOrNull()?.message}")
                 banner.visibility = View.VISIBLE
                 banner.text = "安装失败：${install.exceptionOrNull()?.message} · 点此重试"
                 status("● 安装失败", cBad)
@@ -299,6 +342,7 @@ class DshActivity : ComponentActivity() {
                         val url = DshRuntime.urlIn(line)
                         if (url != null && !loaded) {
                             loaded = true
+                            log("web: $url")
                             runOnUiThread {
                                 subtitle.text = "手机 · " + url.substringAfter("://").substringBefore("/")
                                 web.loadUrl(url)
@@ -309,6 +353,7 @@ class DshActivity : ComponentActivity() {
                     }
                 }
                 if (result.isFailure) {
+                    log("serve failed: ${result.exceptionOrNull()?.message}")
                     runOnUiThread {
                         banner.visibility = View.VISIBLE
                         banner.text = "启动失败：${result.exceptionOrNull()?.message}"
@@ -361,15 +406,19 @@ class DshActivity : ComponentActivity() {
         lifecycleScope.launch {
             val result = runCatching { DshJoin.enroll(this@DshActivity, target) }
             result.onSuccess { where ->
+                log("joined ${target.url} as ${target.seat} ($where)")
                 Toast.makeText(this@DshActivity, "已加入 " + target.seat + "\n" + where, Toast.LENGTH_LONG).show()
                 lifecycleScope.launch(Dispatchers.IO) { runCatching { DshRuntime.stop(this@DshActivity) } }
+                // Give the old server and its hands time to actually exit before a new screen
+                // starts both again: two bridges, one port, and the join looks like a crash.
                 android.os.Handler(mainLooper).postDelayed({
                     finish()
                     startActivity(Intent(this@DshActivity, DshActivity::class.java).apply {
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
                     })
-                }, 1200)
+                }, 3000)
             }.onFailure { error ->
+                log("join failed: ${error.message}")
                 Toast.makeText(this@DshActivity, "加入失败：" + error.message, Toast.LENGTH_LONG).show()
             }
         }
