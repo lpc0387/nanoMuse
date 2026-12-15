@@ -34,7 +34,7 @@ object DshRuntime {
         "root/.dsh/hands/standalone.mjs",
     )
     /** Bumped by the build; a mismatch re-unpacks the tree shipped with this APK. */
-    private const val BUNDLE_VERSION = "dsh-0.2.2-rc.5-node-24.24.0-app-1.0.11-v4"
+    private const val BUNDLE_VERSION = "dsh-0.2.2-rc.5-node-24.24.0-app-1.0.12-v2"
     private val URL_PATTERN = Regex("""http://127\.0\.0\.1:\d+/\?token=[A-Za-z0-9_-]+""")
 
     @Volatile
