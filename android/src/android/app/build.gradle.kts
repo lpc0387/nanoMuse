@@ -57,8 +57,8 @@ android {
         applicationId = "io.github.nanomuse.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 59
-        versionName = "1.0.12"
+        versionCode = 60
+        versionName = "1.0.13"
 
         testInstrumentationRunner = "io.github.nanomuse.testing.AccessibilityPreservingRunner"
 

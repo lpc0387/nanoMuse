@@ -34,7 +34,7 @@ object DshRuntime {
         "root/.dsh/hands/standalone.mjs",
     )
     /** Bumped by the build; a mismatch re-unpacks the tree shipped with this APK. */
-    private const val BUNDLE_VERSION = "dsh-0.2.2-rc.5-node-24.24.0-app-1.0.12-v2"
+    private const val BUNDLE_VERSION = "dsh-0.2.2-rc.5-node-24.24.0-app-1.0.13-v2"
     private val URL_PATTERN = Regex("""http://127\.0\.0\.1:\d+/\?token=[A-Za-z0-9_-]+""")
 
     @Volatile
@@ -158,11 +158,12 @@ object DshRuntime {
 
     /** Stop a running server (the coroutine above also ends when its shell dies). */
     suspend fun stop(context: Context) {
-        // Both halves: the dsh server and the hands bridge. Leaving the hands behind means the
-        // next start cannot bind its port, and a restart loop looks exactly like a broken app.
+        // Both halves: the dsh server and the hands bridge. The server is started as
+        // /opt/dsh/bin/dsh (a symlink), so its argv never contains "lib/bin.js"; match that
+        // path too or the old process outlives the screen and the next start runs a second one.
         ShellExecutor.execute(
             context = context,
-            command = "pkill -f 'lib/bin[.]js' || true; pkill -f 'standalone[.]mjs' || true; sleep 1; echo stopped",
+            command = "pkill -f 'bin/[d]sh --profile web' || true; pkill -f 'lib/bin[.]js' || true; pkill -f 'standalone[.]mjs' || true; sleep 1; echo stopped",
             timeout = 30_000,
         )
         lastResult = "stopped"
@@ -213,7 +214,12 @@ object DshRuntime {
     private fun serveScript(): String = """
         set -eu
         PREFIX=$PREFIX
-        # Match the node entry path, not the phrase in this script's own command line.
+        # One server at a time. Node's argv keeps the path it was started with (/opt/dsh/bin/dsh,
+        # a symlink), so the old "lib/bin[.]js" pattern matched nothing and a recreated screen
+        # left the previous server alive; two servers on one profile is what made the second
+        # one die and the page show ERR_CONNECTION_REFUSED. The bracket keeps pkill from
+        # matching this script's own command line.
+        pkill -f "bin/[d]sh --profile web" 2>/dev/null || true
         pkill -f "lib/bin[.]js" 2>/dev/null || true
         sleep 1
         export PATH="${'$'}PREFIX/node/bin:${'$'}PATH"

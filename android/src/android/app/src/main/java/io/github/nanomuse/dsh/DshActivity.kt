@@ -131,7 +131,29 @@ class DshActivity : ComponentActivity() {
     private fun fail(message: String) {
         banner.visibility = View.VISIBLE
         banner.text = message
-        banner.setOnClickListener { banner.visibility = View.GONE; web.reload() }
+        banner.setOnClickListener {
+            banner.visibility = View.GONE
+            // A reload only refetches the page. If the server that served it is gone, a reload
+            // can never work; the screen has to start the runtime again.
+            if (serverUp) web.reload() else restartScreen()
+        }
+    }
+
+    /** The dsh web process that the current URL points at is alive. */
+    @Volatile
+    private var serverUp = false
+
+    /** The screen itself asked for the runtime to stop (join restart); no error to show. */
+    @Volatile
+    private var stopping = false
+
+    /** Finish this screen and open a fresh one: the new onCreate restarts dsh and its hands. */
+    private fun restartScreen() {
+        log("restart screen")
+        finish()
+        startActivity(Intent(this, DshActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+        })
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -188,7 +210,7 @@ class DshActivity : ComponentActivity() {
             textSize = 20f
             gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
-            setOnClickListener { web.reload() }
+            setOnClickListener { if (serverUp) web.reload() else restartScreen() }
         }
         top.addView(logo)
         top.addView(titles, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
@@ -277,14 +299,22 @@ class DshActivity : ComponentActivity() {
                         bootCard.visibility = View.GONE
                         webCard.visibility = View.VISIBLE
                         web.visibility = View.VISIBLE
+                        banner.visibility = View.GONE
                         status("● 在线", cGood)
+                        // A good page load clears the crash counter, so a later crash is a new fact.
+                        val prefs = getSharedPreferences("dsh_runtime", MODE_PRIVATE)
+                        if (prefs.getInt("restart_count", 0) != 0) prefs.edit().putInt("restart_count", 0).apply()
                     }
                 }
 
                 override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
                     if (request.isForMainFrame) {
                         log("page error: ${error.errorCode} ${error.description} ${request.url}")
-                        runOnUiThread { fail("界面加载失败（${error.errorCode}）${error.description} · 点此重试") }
+                        runOnUiThread {
+                            if (!serverUp) status("● 未运行", cBad)
+                            fail("界面加载失败（${error.errorCode}）${error.description}" +
+                                (if (serverUp) " · 点此重试" else " · 点此重启"))
+                        }
                     }
                 }
             }
@@ -342,6 +372,7 @@ class DshActivity : ComponentActivity() {
                         val url = DshRuntime.urlIn(line)
                         if (url != null && !loaded) {
                             loaded = true
+                            serverUp = true
                             log("web: $url")
                             runOnUiThread {
                                 subtitle.text = "手机 · " + url.substringAfter("://").substringBefore("/")
@@ -352,12 +383,39 @@ class DshActivity : ComponentActivity() {
                         }
                     }
                 }
-                if (result.isFailure) {
-                    log("serve failed: ${result.exceptionOrNull()?.message}")
-                    runOnUiThread {
-                        banner.visibility = View.VISIBLE
-                        banner.text = "启动失败：${result.exceptionOrNull()?.message}"
-                        status("● 未运行", cBad)
+                // serve() only returns when the dsh process is gone: killed for a restart, or
+                // crashed. Tell the truth on screen instead of leaving "在线" over a dead port,
+                // and recover by itself unless it keeps dying (then a person decides).
+                serverUp = false
+                val exit = result.getOrNull()?.exitCode
+                val error = result.exceptionOrNull()
+                if (error is kotlinx.coroutines.CancellationException) {
+                    log("serve cancelled")
+                    return@launch
+                }
+                log("serve ended: exit=$exit error=${error?.message} stopping=$stopping")
+                if (stopping) return@launch
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    status("● 未运行", cBad)
+                    val prefs = getSharedPreferences("dsh_runtime", MODE_PRIVATE)
+                    val now = System.currentTimeMillis()
+                    val recent = now - prefs.getLong("restart_at", 0L) < 60_000L
+                    val count = if (recent) prefs.getInt("restart_count", 0) + 1 else 1
+                    prefs.edit().putLong("restart_at", now).putInt("restart_count", count).apply()
+                    banner.visibility = View.VISIBLE
+                    banner.setOnClickListener { restartScreen() }
+                    if (count <= 3) {
+                        banner.text = "dsh 已停止，正在重新启动…"
+                        android.os.Handler(mainLooper).postDelayed({
+                            if (!isFinishing && !isDestroyed) restartScreen()
+                        }, 1500)
+                    } else {
+                        banner.text = if (error != null) {
+                            "启动失败：${error.message} · 点此重试"
+                        } else {
+                            "dsh 反复停止（退出码 $exit） · 点此重启"
+                        }
                     }
                 }
             }
@@ -407,6 +465,7 @@ class DshActivity : ComponentActivity() {
             val result = runCatching { DshJoin.enroll(this@DshActivity, target) }
             result.onSuccess { where ->
                 log("joined ${target.url} as ${target.seat} ($where)")
+                stopping = true
                 Toast.makeText(this@DshActivity, "已加入 " + target.seat + "\n" + where, Toast.LENGTH_LONG).show()
                 lifecycleScope.launch(Dispatchers.IO) { runCatching { DshRuntime.stop(this@DshActivity) } }
                 // Give the old server and its hands time to actually exit before a new screen
