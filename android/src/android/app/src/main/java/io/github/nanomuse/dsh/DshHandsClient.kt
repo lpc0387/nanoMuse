@@ -1,9 +1,12 @@
 package io.github.nanomuse.dsh
 
 import android.accessibilityservice.AccessibilityService
+import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.Rect
+import android.net.Uri
 import android.util.Base64
 import android.view.accessibility.AccessibilityNodeInfo
 import com.openminis.app.accessibility.MinisAccessibilityService
@@ -29,6 +32,7 @@ import kotlin.math.abs
  * implements.
  */
 class DshHandsClient(
+    private val appContext: Context,
     private val port: Int = DshRuntime.HANDS_PORT,
     private val name: String = "nanoMuse 手机",
 ) {
@@ -48,14 +52,15 @@ class DshHandsClient(
         socket = http.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 connected = true
+                val dm = appContext.resources.displayMetrics
                 webSocket.send(JSONObject().apply {
                     put("kind", "device")
                     put("name", name)
                     put("platform", "android")
                     put("gui", true)
                     put("capsule", true)
-                    put("apps", JSONArray())
-                    put("screen", JSONObject().apply { put("width", 1080); put("height", 2400) })
+                    put("apps", launchableApps())
+                    put("screen", JSONObject().apply { put("width", dm.widthPixels); put("height", dm.heightPixels) })
                 }.toString())
             }
 
@@ -133,16 +138,27 @@ class DshHandsClient(
         val service = service()
         val shot = service?.captureScreenshot()
         val bitmap: Bitmap? = shot?.bitmap
-        val width = bitmap?.width ?: 0
-        val height = bitmap?.height ?: 0
+        // A secure window (system permission dialogs, MIUI consent screens) refuses screenshots.
+        // Accessibility still gives the window's nodes in display pixels, so keep those usable
+        // by falling back to the display size instead of returning a zero-sized screen.
+        val fallback = appContext.resources.displayMetrics
+        val width = bitmap?.width ?: fallback.widthPixels
+        val height = bitmap?.height ?: fallback.heightPixels
         val (pkg, label) = service?.foregroundPackage() ?: (null to null)
+        val appLabel = pkg?.let { p ->
+            runCatching { appContext.packageManager.getApplicationLabel(appContext.packageManager.getApplicationInfo(p, 0)).toString() }
+                .getOrNull()
+        } ?: label
         return JSONObject().apply {
             put("app", pkg ?: "")
-            put("app_name", label ?: pkg ?: "")
+            put("app_name", appLabel ?: pkg ?: "")
             put("width", width)
             put("height", height)
             put("keyboard", false)
             put("screenshot", bitmap?.let { encode(it) } ?: "")
+            if (bitmap == null) {
+                put("note", "this window blocks screenshots; element coordinates below are still valid")
+            }
             put("nodes", nodesOf(service, width, height))
         }
     }
@@ -201,6 +217,8 @@ class DshHandsClient(
             "home" -> if (service?.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME) == true) "home" else "home failed"
             "recents" -> if (service?.performGlobalAction(AccessibilityService.GLOBAL_ACTION_RECENTS) == true) "recents" else "recents failed"
             "enter" -> typeText(service, "\n")
+            "open_app" -> openApp(params.optString("app"))
+            "open_url" -> openUrl(params.optString("url"))
             "scroll" -> {
                 val dy = params.optDouble("dy", -400.0).toFloat()
                 swipe(service, x, y, x, y + dy)
@@ -233,6 +251,67 @@ class DshHandsClient(
         val focused = service.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return "no focused field"
         val ok = service.setNodeText(focused, text)
         return if (ok) "typed ${text.length} chars" else "typing refused"
+    }
+
+    /** Installed launcher apps, so phone_status can tell the agent what names/packages exist. */
+    private fun launchableApps(): JSONArray {
+        val out = JSONArray()
+        val pm = appContext.packageManager
+        val main = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val seen = HashSet<String>()
+        val resolved = runCatching { pm.queryIntentActivities(main, 0) }.getOrDefault(emptyList())
+        for (info in resolved) {
+            val pkg = info.activityInfo?.packageName ?: continue
+            if (!seen.add(pkg)) continue
+            val label = runCatching { info.loadLabel(pm)?.toString() }.getOrNull() ?: pkg
+            out.put(JSONObject().apply {
+                put("id", pkg)
+                put("name", label)
+            })
+            if (out.length() >= 200) break
+        }
+        return out
+    }
+
+    /** Launch an app by package id or by its display name (as phone_status shows it). */
+    private fun openApp(app: String): String {
+        val wanted = app.trim()
+        if (wanted.isEmpty()) return "open_app needs app"
+        val pm = appContext.packageManager
+        val direct = if (wanted.contains('.')) pm.getLaunchIntentForPackage(wanted) else null
+        val launch = direct ?: run {
+            val lower = wanted.lowercase()
+            val main = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+            val resolved = runCatching { pm.queryIntentActivities(main, 0) }.getOrDefault(emptyList())
+            val match = resolved.firstOrNull { info ->
+                val pkg = info.activityInfo?.packageName ?: return@firstOrNull false
+                val label = runCatching { info.loadLabel(pm)?.toString() }.getOrNull() ?: ""
+                pkg.equals(wanted, true) || label.equals(wanted, true) ||
+                    label.contains(wanted, true) || pkg.lowercase().contains(lower)
+            } ?: return "app not found: $wanted"
+            Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                .setClassName(match.activityInfo.packageName, match.activityInfo.name)
+        }
+        return try {
+            appContext.startActivity(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            "opened ${launch.component?.packageName ?: wanted}"
+        } catch (error: Exception) {
+            "open_app failed: ${error.message}"
+        }
+    }
+
+    /** Open a URL in whatever browser handles it. */
+    private fun openUrl(url: String): String {
+        val raw = url.trim()
+        if (raw.isEmpty()) return "open_url needs url"
+        val fixed = if (raw.contains("://")) raw else "https://$raw"
+        return try {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(fixed)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            appContext.startActivity(intent)
+            "opened url $fixed"
+        } catch (error: Exception) {
+            "open_url failed: ${error.message}"
+        }
     }
 
     companion object {

@@ -34,6 +34,7 @@ import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * nanoMuse: the screen for a dsh running on this phone.
@@ -146,6 +147,10 @@ class DshActivity : ComponentActivity() {
     /** The screen itself asked for the runtime to stop (join restart); no error to show. */
     @Volatile
     private var stopping = false
+
+    /** True while this activity is the visible screen; a replaced/old screen must not restart dsh. */
+    @Volatile
+    private var resumed = false
 
     /** Finish this screen and open a fresh one: the new onCreate restarts dsh and its hands. */
     private fun restartScreen() {
@@ -356,7 +361,12 @@ class DshActivity : ComponentActivity() {
         }
 
         lifecycleScope.launch {
-            val install = runCatching { DshRuntime.install(this@DshActivity) { line -> report(line) } }
+            // Unpacking the ~680 MB runtime blocks its thread for several seconds; on the main
+            // thread that is an input ANR (and MIUI can close the app over it), so install runs
+            // on the IO dispatcher and only the UI updates hop back.
+            val install = withContext(Dispatchers.IO) {
+                runCatching { DshRuntime.install(this@DshActivity) { line -> report(line) } }
+            }
             if (install.isFailure) {
                 log("install failed: ${install.exceptionOrNull()?.message}")
                 banner.visibility = View.VISIBLE
@@ -405,24 +415,25 @@ class DshActivity : ComponentActivity() {
                     prefs.edit().putLong("restart_at", now).putInt("restart_count", count).apply()
                     banner.visibility = View.VISIBLE
                     banner.setOnClickListener { restartScreen() }
-                    if (count <= 3) {
+                    if (resumed && count <= 3) {
                         banner.text = "dsh 已停止，正在重新启动…"
                         android.os.Handler(mainLooper).postDelayed({
-                            if (!isFinishing && !isDestroyed) restartScreen()
+                            if (!isFinishing && !isDestroyed && resumed) restartScreen()
                         }, 1500)
                     } else {
                         banner.text = if (error != null) {
                             "启动失败：${error.message} · 点此重试"
                         } else {
-                            "dsh 反复停止（退出码 $exit） · 点此重启"
+                            "dsh 已停止（退出码 $exit） · 点此重启"
                         }
                     }
                 }
             }
-            hands = DshHandsClient().also { it.connect() }
-            lifecycleScope.launch(Dispatchers.IO) {
-                runCatching { DshRuntime.serveHands(this@DshActivity) { line -> report(line) } }
-            }
+            // The phone's hand: connects to the dsh-phone-hands plugin inside dsh web (port
+            // 8788). That plugin both serves the device protocol and registers the phone_*
+            // tools in the agent's tool list; a standalone server would steal its port and
+            // leave the agent with no way to see or touch the screen.
+            hands = DshHandsClient(this@DshActivity).also { it.connect() }
             // Two states in one place: the host (page loaded) and the hand (socket open).
             lifecycleScope.launch {
                 while (true) {
@@ -481,6 +492,16 @@ class DshActivity : ComponentActivity() {
                 Toast.makeText(this@DshActivity, "加入失败：" + error.message, Toast.LENGTH_LONG).show()
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        resumed = true
+    }
+
+    override fun onPause() {
+        resumed = false
+        super.onPause()
     }
 
     override fun onDestroy() {

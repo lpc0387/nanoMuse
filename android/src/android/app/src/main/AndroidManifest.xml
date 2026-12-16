@@ -638,6 +638,7 @@
             android:label="DSH"
             android:icon="@mipmap/ic_dsh"
             android:roundIcon="@mipmap/ic_dsh"
+            android:launchMode="singleTask"
             android:windowSoftInputMode="adjustResize"
             android:configChanges="orientation|screenSize|keyboardHidden">
             <intent-filter>

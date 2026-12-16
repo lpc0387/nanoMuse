@@ -14,8 +14,9 @@ import java.io.File
  * upgrade path on purpose: a dsh that updated itself could change its own dependencies under a
  * build that was tested with one exact tree.
  *
- * The hands bridge (DshHandsClient) then serves the phone's screen to that same dsh over
- * loopback, which is what makes it able to operate apps.
+ * The phone's hand (DshHandsClient) then connects over loopback to the dsh-phone-hands plugin
+ * that runs inside the bundled dsh web. That plugin is both the device-protocol server and the
+ * source of the phone_* agent tools, so the agent can see and operate this phone's screen.
  */
 object DshRuntime {
     const val PORT = 8787
@@ -31,10 +32,9 @@ object DshRuntime {
     private val REQUIRED = listOf(
         "opt/dsh/node/bin/node",
         "opt/dsh/lib/node_modules/@deepseek-ai/dsh/lib/bin.js",
-        "root/.dsh/hands/standalone.mjs",
     )
     /** Bumped by the build; a mismatch re-unpacks the tree shipped with this APK. */
-    private const val BUNDLE_VERSION = "dsh-0.2.2-rc.5-node-24.24.0-app-1.0.15-v1"
+    private const val BUNDLE_VERSION = "dsh-0.2.2-rc.5-node-24.24.0-app-1.0.16-v3"
     private val URL_PATTERN = Regex("""http://127\.0\.0\.1:\d+/\?token=[A-Za-z0-9_-]+""")
 
     @Volatile
@@ -77,11 +77,19 @@ object DshRuntime {
         copyAsset(context, BOOTSTRAP_ASSET, staged)
         val started = System.currentTimeMillis()
         onLine?.invoke("dsh: 解压内置运行时（约 680 MB）…")
+        // A runtime upgrade must not wipe what the phone's own agent installed into its web
+        // profile (plugins such as dsh-mnemon live in package.json's bundles/dependencies).
+        // tar replaces those metadata files with the packaged defaults, so keep them across
+        // the extraction and put them back once the tree is in place.
+        val profileDir = File(rootfs, "root/.dsh/profiles/web")
+        val keptProfile = listOf("package.json", "cordis.patch.yml", "cordis.yml", "pnpm-lock.yaml", "pnpm-workspace.yaml")
+            .mapNotNull { name -> File(profileDir, name).takeIf { it.isFile }?.let { name to it.readBytes() } }
         val (code, output) = unpack(rootfs, staged)
         val seconds = (System.currentTimeMillis() - started) / 1000.0
         staged.delete()
         onLine?.invoke("dsh: 解压完成（tar 退出码 $code，${"%.1f".format(seconds)} 秒）")
         if (code != 0) throw IllegalStateException("解压失败：${output.takeLast(300)}")
+        for ((name, bytes) in keptProfile) File(profileDir, name).writeBytes(bytes)
         // Fail loudly if the tree is not what the start script expects.
         for (required in REQUIRED) {
             if (!File(rootfs, required).exists()) throw IllegalStateException("解压后缺少 $required")
@@ -111,6 +119,9 @@ object DshRuntime {
             // The command tools spawn these: bash for tool-bash, rg for the ripgrep-backed
             // search. The archive is built on Windows (no exec bit), so set them here.
             "chmod 755 '$root/bin/bash' 2>/dev/null || true",
+            // The tree nests dsh's own node_modules one level down; the top-level path is kept
+            // too in case a future bundle hoists the ripgrep package.
+            "chmod 755 '$modules/@deepseek-ai/dsh/node_modules/@vscode/ripgrep-linux-arm64/bin/rg' 2>/dev/null || true",
             "chmod 755 '$modules/@vscode/ripgrep-linux-arm64/bin/rg' 2>/dev/null || true",
             "mkdir -p '$root/opt/dsh/bin' '$root/root/.dsh/profiles/web/node_modules'",
             "ln -sf ../lib/node_modules/@deepseek-ai/dsh/lib/bin.js '$root/opt/dsh/bin/dsh'",
@@ -174,30 +185,6 @@ object DshRuntime {
     }
 
     /**
-     * Serve the hands protocol on loopback (the standalone runner in the plugin package).
-     *
-     * The plugin can also be mounted inside dsh; this path is used until that mount is
-     * reliable, and it speaks the same device protocol the hand connects to.
-     */
-    suspend fun serveHands(context: Context, onLine: (String) -> Unit): ShellExecutor.ShellResult {
-        ensureSandbox(context, onLine)
-        // One bridge at a time, killed from outside: the pattern is bracketed so this command
-        // cannot match itself, and the hands script must not carry a pkill of its own (its
-        // command line mentions `standalone.mjs`, so it would kill the shell that runs it).
-        ShellExecutor.execute(
-            context = context,
-            command = "pkill -f 'standalone[.]mjs' || true",
-            timeout = 30_000,
-        )
-        return ShellExecutor.execute(
-            context = context,
-            command = handsScript(),
-            timeout = 6 * 60 * 60 * 1000,
-            lineCallback = onLine,
-        )
-    }
-
-    /**
      * Boot the sandbox on demand.
      *
      * The join path runs before the screen has started anything (a QR intent opens the app and
@@ -235,14 +222,5 @@ object DshRuntime {
         # Port 0: the OS picks one, so a stale instance cannot make this start fail.
         # The tree is fixed inside the APK, so nothing here reaches the network to update it.
         "${'$'}PREFIX/bin/dsh" --profile web --port 0 --no-open 2>&1 | tee -a /tmp/dsh-web.log
-    """.trimIndent()
-
-    private fun handsScript(): String = """
-        set -eu
-        HANDS=/root/.dsh/hands
-        [ -f "${'$'}HANDS/standalone.mjs" ] || { echo "[hands] missing ${'$'}HANDS/standalone.mjs"; exit 2; }
-        cd "${'$'}HANDS"
-        export NODE_ICU_DATA=/usr/share/icu/76.1
-        exec $PREFIX/node/bin/node standalone.mjs $HANDS_PORT
     """.trimIndent()
 }
