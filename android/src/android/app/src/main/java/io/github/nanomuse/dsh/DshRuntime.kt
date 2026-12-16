@@ -34,7 +34,7 @@ object DshRuntime {
         "root/.dsh/hands/standalone.mjs",
     )
     /** Bumped by the build; a mismatch re-unpacks the tree shipped with this APK. */
-    private const val BUNDLE_VERSION = "dsh-0.2.2-rc.5-node-24.24.0-app-1.0.13-v2"
+    private const val BUNDLE_VERSION = "dsh-0.2.2-rc.5-node-24.24.0-app-1.0.15-v1"
     private val URL_PATTERN = Regex("""http://127\.0\.0\.1:\d+/\?token=[A-Za-z0-9_-]+""")
 
     @Volatile
@@ -108,6 +108,10 @@ object DshRuntime {
             "mv '$root/node_modules' '$modules'",
             "chmod 755 '$root/opt/dsh/node/bin/node'",
             "chmod 755 '$modules/@deepseek-ai/dsh/lib/bin.js'",
+            // The command tools spawn these: bash for tool-bash, rg for the ripgrep-backed
+            // search. The archive is built on Windows (no exec bit), so set them here.
+            "chmod 755 '$root/bin/bash' 2>/dev/null || true",
+            "chmod 755 '$modules/@vscode/ripgrep-linux-arm64/bin/rg' 2>/dev/null || true",
             "mkdir -p '$root/opt/dsh/bin' '$root/root/.dsh/profiles/web/node_modules'",
             "ln -sf ../lib/node_modules/@deepseek-ai/dsh/lib/bin.js '$root/opt/dsh/bin/dsh'",
             "ln -sfn '$modules/@deepseek-ai/dsh/node_modules/@deepseek-ai' " +
