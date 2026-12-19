@@ -34,7 +34,7 @@ object DshRuntime {
         "opt/dsh/lib/node_modules/@deepseek-ai/dsh/lib/bin.js",
     )
     /** Bumped by the build; a mismatch re-unpacks the tree shipped with this APK. */
-    private const val BUNDLE_VERSION = "dsh-0.2.2-rc.5-node-24.24.0-app-1.0.17-v1"
+    private const val BUNDLE_VERSION = "dsh-0.2.2-rc.5-node-24.24.0-app-1.0.18-v2"
     private val URL_PATTERN = Regex("""http://127\.0\.0\.1:\d+/\?token=[A-Za-z0-9_-]+""")
 
     @Volatile
@@ -125,7 +125,10 @@ object DshRuntime {
             "chmod 755 '$modules/@vscode/ripgrep-linux-arm64/bin/rg' 2>/dev/null || true",
             "mkdir -p '$root/opt/dsh/bin' '$root/root/.dsh/profiles/web/node_modules'",
             "ln -sf ../lib/node_modules/@deepseek-ai/dsh/lib/bin.js '$root/opt/dsh/bin/dsh'",
-            "ln -sfn '$modules/@deepseek-ai/dsh/node_modules/@deepseek-ai' " +
+            // Resolved inside the PRoot rootfs: a host-absolute target ($root/...) does not
+            // exist in the sandbox, which broke every profile plugin importing @deepseek-ai/*
+            // (the SenseVoice worker's @deepseek-ai/schemastery lookup).
+            "ln -sfn '$PREFIX/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai' " +
                 "'$root/root/.dsh/profiles/web/node_modules/@deepseek-ai'",
             "echo '$BUNDLE_VERSION' > '$root/$MARKER_REL'",
         ).joinToString("\n")

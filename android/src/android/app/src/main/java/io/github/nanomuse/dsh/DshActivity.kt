@@ -1,8 +1,12 @@
 package io.github.nanomuse.dsh
 
+import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
 import android.widget.EditText
 import android.widget.Toast
 import android.graphics.Color
@@ -15,6 +19,8 @@ import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.ConsoleMessage
+import android.webkit.PermissionRequest
+import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -26,6 +32,7 @@ import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
 import androidx.activity.ComponentActivity
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.lifecycle.lifecycleScope
 import java.io.File
 import java.text.SimpleDateFormat
@@ -53,6 +60,36 @@ class DshActivity : ComponentActivity() {
     private lateinit var web: WebView
     private lateinit var webCard: FrameLayout
     private var hands: DshHandsClient? = null
+
+    /**
+     * The WebView page cannot open Android's file picker or answer a microphone prompt by
+     * itself. Without these two bridges, `+ → 文件` does nothing and voice input stops at
+     * "麦克风权限未开启", which used to send people to the system browser instead.
+     */
+    private var filePathCallback: ValueCallback<Array<Uri>>? = null
+    private var pendingPermissionRequest: PermissionRequest? = null
+    private val filePicker = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val callback = filePathCallback
+        filePathCallback = null
+        if (callback == null) return@registerForActivityResult
+        val data = result.data
+        val clip = data?.clipData
+        val uris: Array<Uri>? = when {
+            result.resultCode != Activity.RESULT_OK -> null
+            clip != null -> (0 until clip.itemCount).mapNotNull { clip.getItemAt(it).uri }.toTypedArray()
+            data?.data != null -> arrayOf(data.data!!)
+            else -> null
+        }
+        log("file chooser result: ${uris?.size ?: 0} file(s)")
+        callback.onReceiveValue(uris)
+    }
+    private val micPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        val request = pendingPermissionRequest
+        pendingPermissionRequest = null
+        if (request == null) return@registerForActivityResult
+        log("mic permission granted=$granted")
+        if (granted) request.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE)) else request.deny()
+    }
 
     private val cBg = Color.parseColor("#0F1115")
     private val cBar = Color.parseColor("#151A22")
@@ -282,6 +319,7 @@ class DshActivity : ComponentActivity() {
             settings.displayZoomControls = false
             settings.loadWithOverviewMode = false
             settings.useWideViewPort = false
+            settings.mediaPlaybackRequiresUserGesture = false
             isVerticalScrollBarEnabled = false
             isHorizontalScrollBarEnabled = false
             overScrollMode = View.OVER_SCROLL_NEVER
@@ -293,6 +331,68 @@ class DshActivity : ComponentActivity() {
                 override fun onConsoleMessage(message: ConsoleMessage): Boolean {
                     log("[console] ${message.message()} (${message.sourceId()}:${message.lineNumber()})")
                     return true
+                }
+
+                /** `+ → 文件` and the `/file` command click a hidden `<input type=file>`. */
+                override fun onShowFileChooser(
+                    webView: WebView?,
+                    filePathCallback: ValueCallback<Array<Uri>>,
+                    fileChooserParams: WebChromeClient.FileChooserParams,
+                ): Boolean {
+                    this@DshActivity.filePathCallback?.onReceiveValue(null)
+                    this@DshActivity.filePathCallback = filePathCallback
+                    log("file chooser requested")
+                    val accepted = fileChooserParams.acceptTypes?.filter { it.isNotBlank() } ?: emptyList()
+                    val mimes = accepted.filter { it.contains('/') }
+                    val onlyMime = mimes.isNotEmpty() && accepted.all { it.contains('/') }
+                    val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = if (onlyMime && mimes.size == 1) mimes[0] else "*/*"
+                        if (onlyMime && mimes.size > 1) putExtra(Intent.EXTRA_MIME_TYPES, mimes.toTypedArray())
+                        if (fileChooserParams.mode == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE) {
+                            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                        }
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    return try {
+                        filePicker.launch(intent)
+                        true
+                    } catch (error: Exception) {
+                        this@DshActivity.filePathCallback = null
+                        filePathCallback.onReceiveValue(null)
+                        log("file chooser failed: ${error.message}")
+                        false
+                    }
+                }
+
+                /** Voice input records through `navigator.mediaDevices.getUserMedia({ audio })`. */
+                override fun onPermissionRequest(request: PermissionRequest) {
+                    val resources = request.resources ?: emptyArray()
+                    log("web permission requested: ${resources.joinToString(" ") { it.substringAfterLast('.') }}")
+                    if (!resources.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE)) {
+                        log("web permission denied (no audio capture)")
+                        request.deny()
+                        return
+                    }
+                    if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                        log("web permission granted: audio capture")
+                        request.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))
+                        return
+                    }
+                    pendingPermissionRequest?.deny()
+                    pendingPermissionRequest = request
+                    try {
+                        micPermission.launch(Manifest.permission.RECORD_AUDIO)
+                    } catch (error: Exception) {
+                        pendingPermissionRequest = null
+                        request.deny()
+                        log("mic permission request failed: ${error.message}")
+                    }
+                }
+
+                override fun onPermissionRequestCanceled(request: PermissionRequest) {
+                    log("web permission canceled")
+                    if (pendingPermissionRequest === request) pendingPermissionRequest = null
                 }
             }
             webViewClient = object : WebViewClient() {
@@ -505,6 +605,10 @@ class DshActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        filePathCallback?.onReceiveValue(null)
+        filePathCallback = null
+        pendingPermissionRequest?.deny()
+        pendingPermissionRequest = null
         hands?.close()
         hands = null
         web.destroy()
